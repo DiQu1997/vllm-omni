@@ -457,7 +457,171 @@ This monitor is intentionally separate from the existing profiling tools:
 | `profiler_config` (`torch` / `cuda`) | GPU/CPU kernels inside a stage worker | `trace.json`, Nsight, operator tables |
 | Prometheus `/metrics` (`vllm:omni_*`) | Pipeline SLOs and cross-stage transfer | Continuous scrape endpoint |
 | `--enable-orch-monitor` | Orchestrator poll loop + replica queue backlog | Single JSON file at shutdown |
+| `vllm bench startup --omni` | Repeatable cold / warm wall-clock startup timing | CLI summary + optional benchmark JSON |
+| `tools/profile_startup.py` (`py-spy` / `viztracer`) | Multi-process Python startup & shutdown bottlenecks | Annotated Perfetto trace + per-process summary |
 
 The orchestrator monitor does not use `torch.profiler` because the bottleneck signal lives in the orchestrator process (poll-loop duty cycle and queue depth), not inside stage workers. It complements Prometheus metrics when you need a post-run time series for a benchmark or regression run.
 
 Process liveness monitors (`monitor_engine_liveness`, worker/engine-core monitors) are unrelated: they detect crashed workers, not orchestrator load.
+
+## 9. Profiling Startup and Shutdown
+
+The request-scoped `start_profile` / `stop_profile` controls in Sections 1–7 intentionally exclude engine construction and teardown. To diagnose slow initialization or teardown across an entire Omni pipeline — both offline (`Omni(...)`) and online (`vllm serve --omni`) — profile the full process tree from outside the runtime.
+
+### Why process-tree profiling is required
+
+A single vLLM-Omni launch spans multiple Python processes and background threads:
+
+- **Entrypoint / API process (`Omni`, `AsyncOmni`, or `APIServer`)**: resolves pipeline and deploy configs, checks or downloads model artifacts, runs the background `orchestrator` thread, and coordinates stage startup/shutdown. When `--api-server-count > 1`, multiple API worker processes attach to shared stage engines.
+- **AR and Generation stage processes (`StageEngineCoreProc`)**: one subprocess per stage replica (and per local DP rank), responsible for model loading, `torch.compile` / Triton / FlashInfer warmup, KV cache allocation, and CUDA graph capture.
+- **Diffusion stage and worker processes (`StageDiffusionProc` and `DiffusionWorker`)**: `StageDiffusionProc` runs `DiffusionEngine` in a child process and, under `MultiprocDiffusionExecutor`, spawns `DiffusionWorker` grandchildren that register `SIGKILL` as their parent-death signal.
+
+Because stage workers normally launch via `spawn` (fresh interpreter imports in every child) and `DiffusionWorker` grandchildren may exit via `SIGKILL`, an external sampling profiler (`py-spy record --subprocesses`) is the recommended baseline across **all** stage types:
+
+| Goal | Recommended tool | Notes |
+| --- | --- | --- |
+| Authoritative cold / warm wall-clock numbers | `vllm bench startup <model> --omni` | Never report benchmark latencies from a profiled run |
+| Unified multi-process startup & shutdown timeline (CPU + waits) | `python tools/profile_startup.py record` (`py-spy --subprocesses`) | Zero runtime code changes; works across `spawn` and `fork`, AR/Generation/Diffusion, and `SIGKILL` worker teardown |
+| Exact Python call counts and microsecond nesting | `viztracer --log_multiprocess` + `tools/profile_startup.py analyze` | Best for counting repeated `copy.deepcopy`, Pydantic validation, or config resolution calls; adds tracing overhead |
+| Fast top-level import audit (no `ptrace` required) | `python -X importtime` | Identifies heavy eager module imports in a single process |
+| Native CUDA initialization & compilation kernel timeline | `nsys profile --trace-fork-before-exec=true --sample=process-tree` | Complements Python traces when time is spent inside CUDA runtime or kernel compilation |
+
+### Prerequisites and measurement discipline
+
+Install `py-spy` (and optionally `viztracer`) in your development environment:
+
+```bash
+pip install py-spy viztracer
+```
+
+- **Linux / Docker `ptrace` permissions**: `py-spy` reads child process memory via `process_vm_readv` / `ptrace`. If `/proc/sys/kernel/yama/ptrace_scope` is `1`, run with `sudo -E`, temporarily set `sudo sysctl -w kernel.yama.ptrace_scope=0`, or add `--cap-add SYS_PTRACE` to `docker run`.
+- **CPU-only vs. blocking waits (`--idle`)**: By default, `py-spy` samples only active CPU threads. Pass `--idle` whenever you suspect **blocking waits** (Hugging Face Hub HTTP requests, file locks, ZMQ startup handshakes, or serial stage shutdown waits); omit `--idle` when you want pure Python CPU hotspots to stand out.
+- **Separate cold, warm, eager, and offline runs**:
+    - Pin `VLLM_CACHE_ROOT` and `TORCHINDUCTOR_CACHE_DIR` to compare **cold** (empty directories) vs. **warm** (populated caches, verifying `OmniModelConfig.compile_factors()` cache hits).
+    - Add `--enforce-eager` (or `enforce_eager=True`) in a separate run to strip out `torch.compile` and CUDA graph capture so avoidable Python overhead (imports, `deepcopy`, config validation) is immediately visible.
+    - Compare default networking against `HF_HUB_OFFLINE=1` on an already-cached checkpoint to expose redundant Hugging Face Hub round trips.
+
+### Profiling offline startup and shutdown (`Omni(...)`)
+
+Use `tools/profile_startup.py record` to wrap any offline initialization script across AR/TTS or Diffusion models. The wrapper runs `py-spy record --subprocesses`, converts the multi-process samples into a single Perfetto Chrome Trace JSON with human-readable Omni stage track names, and prints a per-process bottleneck summary:
+
+```bash
+export VLLM_CACHE_ROOT=/tmp/omni_profile_cache
+export TORCHINDUCTOR_CACHE_DIR=/tmp/omni_inductor_cache
+
+python tools/profile_startup.py record \
+  --idle \
+  -o /tmp/omni_offline_startup.perfetto.json \
+  --json-summary /tmp/omni_offline_summary.json \
+  -- python -c '
+from vllm_omni import Omni
+
+omni = Omni(model="Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", enforce_eager=True)
+omni.close()
+'
+```
+
+The same command works unchanged for Diffusion pipelines (for example, replacing the model with a local tiny diffusion checkpoint or `Qwen/Qwen-Image`).
+
+If you prefer to invoke `py-spy` directly (for example with `sudo` on a locked-down host), record Speedscope JSON and pass it to `analyze`:
+
+```bash
+sudo -E env PATH="$PATH" py-spy record \
+  --subprocesses --rate 100 --idle \
+  --format speedscope \
+  -o /tmp/raw_startup.speedscope.json \
+  -- python my_offline_init.py
+
+python tools/profile_startup.py analyze \
+  /tmp/raw_startup.speedscope.json \
+  -o /tmp/omni_offline_startup.perfetto.json
+```
+
+### Profiling online serving startup and shutdown (`vllm serve --omni`)
+
+When profiling `vllm serve --omni`, sending `SIGINT` (Ctrl-C) directly to `py-spy` detaches the sampler *before* the server tears down its stage workers. Instead, pass `--wait-health-url` to `tools/profile_startup.py record`: it polls `/health` until HTTP 200, logs the exact launch-to-ready time, and sends `SIGTERM` to the server child process while `py-spy` keeps recording the entire graceful shutdown across all stages:
+
+```bash
+python tools/profile_startup.py record \
+  --idle \
+  --wait-health-url http://127.0.0.1:8091/health \
+  --post-ready-delay 1.0 \
+  -o /tmp/omni_online_startup_shutdown.perfetto.json \
+  --json-summary /tmp/omni_online_summary.json \
+  -- vllm serve Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice \
+       --omni \
+       --port 8091 \
+       --enforce-eager
+```
+
+### Deep-diving call counts and imports (`viztracer` and `-X importtime`)
+
+Sampling at 100 Hz can miss sub-millisecond functions called thousands of times. When a `py-spy` bucket points to Python config or object-copy overhead, run `viztracer` with depth and duration filters (unfiltered multi-process traces can grow to gigabytes and distort startup time):
+
+```bash
+viztracer \
+  --log_multiprocess \
+  --ignore_c_function \
+  --min_duration 0.5ms \
+  --max_stack_depth 25 \
+  --tracer_entries 2000000 \
+  -o /tmp/omni_viztracer.json \
+  -- my_offline_init.py
+
+# Annotate process names for Perfetto and print the per-process bucket summary:
+python tools/profile_startup.py analyze \
+  /tmp/omni_viztracer.json \
+  -o /tmp/omni_viztracer.perfetto.json
+```
+
+> **Note:** `viztracer` flushes its ring buffer on normal exit or `SIGTERM`. Processes that terminate via `SIGKILL` (such as `DiffusionWorker` grandchildren when their parent exits abruptly) may be omitted from `viztracer` output; use `py-spy --subprocesses` whenever you need guaranteed coverage of every worker process during shutdown.
+
+To audit eager top-level module imports without root or `ptrace` permissions:
+
+```bash
+python -X importtime -c "import vllm_omni.entrypoints.cli.serve" 2>&1 | tail -n 40
+```
+
+### Navigating multi-process traces in Perfetto
+
+Open the generated `.perfetto.json` (or `.perfetto.json.gz`) in [Perfetto UI](https://ui.perfetto.dev/):
+
+1. **Pin primary stage tracks**: `tools/profile_startup.py` labels and orders tracks from top to bottom as `[Frontend / Orchestrator] APIServer` (or `Omni MainProcess`), `[Stage N EngineCore] replica=M`, `[Diffusion Stage] StageDiffusionProc`, and `[Diffusion Worker] GPU WorkerProc`. Pin each process's `MainThread` and the parent's `orchestrator` thread.
+2. **Ignore background polling threads**: Threads named `ResultPump`, ZMQ receiver/sender threads, heartbeat threads, and `tqdm` monitors spend nearly all of their lifetime in `ipc_idle_wait` (`poll` / `select`) when `--idle` is enabled.
+3. **Check cross-process alignment**:
+    - **Startup**: Look horizontally across stages. If `Stage 1` sits idle in `acquire_device_locks` or starts only after `Stage 0` finishes, initialization is serialized on shared-GPU locks (default when `parallel_stage_init` is disabled).
+    - **Shutdown**: After `/health` becomes ready and `SIGTERM` is delivered, check whether `client.shutdown()` calls run sequentially across stages/replicas or block waiting on a specific worker's join timeout.
+4. **Inspect avoidable Python bottleneck buckets**: `tools/profile_startup.py` classifies every sample stack into priority-ordered buckets (`shutdown`, `hf_hub`, `compile_jit`, `weight_load`, `config_validation`, `deepcopy`, `import`, `ipc_idle_wait`, `other`). High time in `hf_hub` on a warm cache indicates missing `local_files_only=True` fast paths; high `compile_jit` on a warm cache indicates unstable `compile_factors()`; high `deepcopy`, `config_validation`, or `import` indicates eager work or disabled features being initialized unconditionally.
+
+You can also query any trace converted by `tools/profile_startup.py` (or recorded by `viztracer`) directly in the Perfetto UI **Query (SQL)** tab:
+
+```sql
+-- 1. Total traced slice duration per process and category bucket
+SELECT
+  p.name AS process_name,
+  s.cat AS bucket,
+  COUNT(*) AS slice_count,
+  ROUND(SUM(s.dur) / 1e9, 3) AS cumulative_dur_s
+FROM slice s
+JOIN thread_track tt ON s.track_id = tt.id
+JOIN thread t ON tt.utid = t.utid
+JOIN process p ON t.upid = p.upid
+WHERE s.depth = 0
+GROUP BY p.name, s.cat
+ORDER BY cumulative_dur_s DESC;
+
+-- 2. Longest startup/shutdown slices across all stage processes
+SELECT
+  p.name AS process_name,
+  t.name AS thread_name,
+  s.name AS frame,
+  ROUND((s.ts - (SELECT MIN(ts) FROM slice)) / 1e9, 3) AS rel_start_s,
+  ROUND(s.dur / 1e9, 3) AS dur_s
+FROM slice s
+JOIN thread_track tt ON s.track_id = tt.id
+JOIN thread t ON tt.utid = t.utid
+JOIN process p ON t.upid = p.upid
+WHERE s.dur > 100000000 -- > 100 ms (Perfetto slice.ts / slice.dur are in ns)
+ORDER BY s.dur DESC
+LIMIT 30;
+```

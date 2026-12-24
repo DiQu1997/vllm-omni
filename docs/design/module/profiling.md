@@ -10,10 +10,12 @@ primary_code_paths:
   - vllm_omni/utils/profiler.py
 related_code_paths:
   - vllm_omni/entrypoints/**
+  - tools/profile_startup.py
 depends_on:
   - observability.md
 validation_paths:
   - tests/profile/**
+  - tests/tools/test_profile_startup.py
   - tests/utils/test_profiler.py
 upstream_refs:
   - vllm.profiler
@@ -46,6 +48,14 @@ resets to defaults, reuse the inactive profiler unless event accumulation is
 enabled. Accumulating sessions rebuild to keep recordings independent. Mutable
 or opaque options also rebuild because they may have changed in place. Nonempty
 overrides ignored during an active session produce a warning.
+
+Startup and shutdown profiling intentionally stays outside the runtime worker
+wrappers so default initialization incurs zero instrumentation overhead
+(`PROFILE-INV-001`) and covers early interpreter imports, `spawn`/`fork`
+transitions, and worker teardown across all stage types. Developer workflows
+and the offline/Perfetto post-processor in `tools/profile_startup.py` are
+documented in the
+[startup and shutdown profiling guide](../../contributing/profiling.md#9-profiling-startup-and-shutdown).
 
 ## Candidate invariants
 
