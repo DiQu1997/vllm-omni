@@ -18,16 +18,37 @@ TRANSFER_ENGINE_CONNECTOR_NAMES = frozenset(
 )
 
 # Connector `extra` keys that are unique per launch (see `load_omni_transfer_config`),
-# but don't affect the model graph, and are therefore excluded from the compile cache key.
+# or carry stage routing identity without affecting the model computation graph.
 PER_LAUNCH_EXTRA_KEYS = frozenset({"wakeup_scope"})
+NON_COMPILE_CONNECTOR_KEYS = PER_LAUNCH_EXTRA_KEYS | frozenset({"stage_id", "from_stage", "to_stage"})
+NON_COMPILE_OMNI_KV_KEYS = frozenset(
+    {
+        "stage_id",
+        "omni_from_stage",
+        "omni_to_stage",
+        "engine_input_source",
+    }
+)
 
 
 def connector_hash_factors(connector_config: dict[str, Any]) -> dict[str, Any]:
     """Filters the entries of a serialized connector dict to get the config to be used for the
-    compile cache key (i.e., everything except PER_LAUNCH_EXTRA_KEYS)."""
-    factors = {key: value for key, value in connector_config.items() if key not in PER_LAUNCH_EXTRA_KEYS}
-    if isinstance(factors.get("extra"), dict):
-        factors["extra"] = connector_hash_factors(factors["extra"])
+    compile cache key (excluding per-launch UUIDs and stage routing IDs)."""
+    factors: dict[str, Any] = {}
+    for key, value in connector_config.items():
+        if key in NON_COMPILE_CONNECTOR_KEYS:
+            continue
+        factors[key] = connector_hash_factors(value) if isinstance(value, dict) else value
+    return factors
+
+
+def omni_kv_hash_factors(omni_kv_config: dict[str, Any]) -> dict[str, Any]:
+    """Filters `omni_kv_config` for the compile cache key, keeping graph-shaping flags
+    (e.g. `need_send_cache`, `need_recv_cache`, `per_sample_kv`) while stripping per-launch
+    connector UUIDs and stage routing IDs."""
+    factors = {key: value for key, value in omni_kv_config.items() if key not in NON_COMPILE_OMNI_KV_KEYS}
+    if isinstance(factors.get("connector_config"), dict):
+        factors["connector_config"] = connector_hash_factors(factors["connector_config"])
     return factors
 
 

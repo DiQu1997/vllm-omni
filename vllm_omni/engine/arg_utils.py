@@ -708,6 +708,7 @@ class OmniEngineArgs(EngineArgs):
                         logger.warning("Failed to download tokenizer subfolder: %s", e)
 
         # Build the vLLM config first, then use it to create the Omni config.
+        temp_config_dir = getattr(self, "_temp_config_dir", None)
         try:
             model_config = super().create_model_config()
         finally:
@@ -756,6 +757,15 @@ class OmniEngineArgs(EngineArgs):
             has_sampling_extra_args=self.has_sampling_extra_args,
             sampling_extra_args_keys=tuple(self.sampling_extra_args_keys or ()),
         )
+        if temp_config_dir is not None:
+            # AutoConfig.from_pretrained(temp_config_dir) stamps the per-launch
+            # mkdtemp path onto `_name_or_path`, which PretrainedConfig serializes
+            # into `compile_factors()`. Restore the logical model identifier.
+            for cfg_attr in ("hf_config", "hf_text_config"):
+                sub_cfg = getattr(omni_config, cfg_attr, None)
+                if sub_cfg is not None and getattr(sub_cfg, "_name_or_path", None) == temp_config_dir:
+                    sub_cfg._name_or_path = self.model
+
         return omni_config
 
 

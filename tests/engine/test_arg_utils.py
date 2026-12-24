@@ -29,7 +29,7 @@ from vllm.v1.worker.gpu.sample.logit_bias import LogitBiasState
 
 from tests.helpers.mock import patch_hf_snapshot_download
 from tests.helpers.stage_config import get_deploy_config_path
-from vllm_omni.config.model import OmniModelConfig
+from vllm_omni.config.model import _NON_COMPILE_OMNI_FACTORS, OmniModelConfig
 from vllm_omni.distributed.omni_connectors.utils.initialization import (
     load_omni_transfer_config,
     resolve_omni_kv_config_for_stage,
@@ -321,6 +321,147 @@ def test_scheduler_window_policy_preserves_the_model_compile_key():
         "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy"
     )
     assert hash_config(config) == original
+
+
+@pytest.mark.parametrize(
+    ("field_name", "override_value"),
+    [
+        ("active_stream_window", 4),
+        ("codec_frame_rate_hz", 25.0),
+        ("dit_load_aware_config", {"ar_stage_id": 0, "dit_stage_id": 1, "threshold": 2}),
+        ("has_sampling_extra_args", True),
+        (
+            "pooling_output_decoder",
+            "vllm_omni.model_executor.stage_input_processors.forced_aligner.decode_pooling_output",
+        ),
+        ("recompute_preemption", "fail"),
+        ("requires_full_payload_input", True),
+        ("sampling_extra_args_keys", ("cfg_role",)),
+        (
+            "scheduler_window_policy",
+            "vllm_omni.model_executor.models.minicpmo_4_5.duplex.window_kv.MiniCPMO45SchedulerWindowPolicy",
+        ),
+        (
+            "scheduling_metadata_adapter",
+            "vllm_omni.worker.scheduling_metadata_adapter.DefaultSchedulingMetadataAdapter",
+        ),
+        ("stage_id", 2),
+        ("supports_pending_generation", True),
+        ("supports_resumable_speech", True),
+        ("worker_type", "generation"),
+    ],
+)
+def test_non_compile_omni_factors_preserve_model_compile_key(field_name, override_value):
+    """Scheduler, routing, and pre-/post-runner hook fields must not invalidate the compile cache."""
+    assert _NON_COMPILE_OMNI_FACTORS <= set(OmniModelConfig.__dataclass_fields__)
+    config = OmniEngineArgs(worker_cls=AR_WORKER_CLS).create_engine_config()
+    assert field_name in _NON_COMPILE_OMNI_FACTORS
+    assert field_name not in config.model_config.compile_factors()
+    original = hash_config(config)
+    setattr(config.model_config, field_name, override_value)
+    assert hash_config(config) == original
+
+
+def test_stage_routing_and_kv_ids_preserve_compile_key_while_graph_knobs_change_it():
+    """`stage_id` injected into connector `extra` or `omni_kv_config` must not break cache hits,
+    while graph-shaping knobs (`need_send_cache`, `duplex_max_sessions`, `has_downstream_stages`) must."""
+    stage0 = OmniEngineArgs(
+        worker_cls=AR_WORKER_CLS,
+        stage_id=0,
+        omni_kv_config={
+            "need_send_cache": True,
+            "stage_id": 0,
+            "omni_from_stage": "0",
+            "omni_to_stage": "1",
+            "engine_input_source": [],
+            "connector_config": {"type": "SharedMemoryConnector", "extra": {"wakeup_scope": "uuid-a", "stage_id": 0}},
+        },
+    ).create_engine_config()
+    stage1 = OmniEngineArgs(
+        worker_cls=AR_WORKER_CLS,
+        stage_id=1,
+        omni_kv_config={
+            "need_send_cache": True,
+            "stage_id": 1,
+            "omni_from_stage": "1",
+            "omni_to_stage": "2",
+            "engine_input_source": [0],
+            "connector_config": {"type": "SharedMemoryConnector", "extra": {"wakeup_scope": "uuid-b", "stage_id": 1}},
+        },
+    ).create_engine_config()
+    base_hash = hash_config(stage0)
+    assert hash_config(stage1) == base_hash
+
+    stage1.model_config.omni_kv_config["need_send_cache"] = False
+    assert hash_config(stage1) != base_hash
+
+    duplex_changed = OmniEngineArgs(worker_cls=AR_WORKER_CLS, duplex_max_sessions=4).create_engine_config()
+    assert hash_config(duplex_changed) != hash_config(OmniEngineArgs(worker_cls=AR_WORKER_CLS).create_engine_config())
+
+    terminal_changed = OmniEngineArgs(worker_cls=AR_WORKER_CLS, has_downstream_stages=False).create_engine_config()
+    assert hash_config(terminal_changed) != hash_config(OmniEngineArgs(worker_cls=AR_WORKER_CLS).create_engine_config())
+
+
+def test_all_deploy_transfer_configs_produce_stable_hashes_across_launches():
+    """Every shipped deploy YAML must produce identical per-stage compile hashes across two fresh launches."""
+    from pathlib import Path
+
+    import vllm_omni
+    from vllm_omni.config.stage_config import resolve_deploy_yaml
+
+    deploy_dir = Path(vllm_omni.__file__).resolve().parent / "deploy"
+    yaml_files = sorted(deploy_dir.glob("*.yaml"))
+    assert yaml_files
+
+    cfg_a = OmniEngineArgs(worker_cls=AR_WORKER_CLS).create_engine_config()
+    cfg_b = OmniEngineArgs(worker_cls=AR_WORKER_CLS).create_engine_config()
+
+    checked = 0
+    for yaml_path in yaml_files:
+        resolved_yaml = resolve_deploy_yaml(yaml_path)
+        transfer_a = load_omni_transfer_config(config_dict=resolved_yaml)
+        transfer_b = load_omni_transfer_config(config_dict=resolved_yaml)
+        if transfer_a is None or transfer_b is None or not transfer_a.connectors:
+            continue
+        for stage_id in (0, 1):
+            spec_a = get_stage_connector_spec(transfer_a, stage_id, async_chunk=True)
+            spec_b = get_stage_connector_spec(transfer_b, stage_id, async_chunk=True)
+            kv_a = resolve_omni_kv_config_for_stage(transfer_a, stage_id)[0]
+            kv_b = resolve_omni_kv_config_for_stage(transfer_b, stage_id)[0]
+
+            cfg_a.model_config.stage_connector_config = {
+                "name": spec_a.get("name", "SharedMemoryConnector"),
+                "extra": {**spec_a.get("extra", {}), "stage_id": stage_id},
+            }
+            cfg_b.model_config.stage_connector_config = {
+                "name": spec_b.get("name", "SharedMemoryConnector"),
+                "extra": {**spec_b.get("extra", {}), "stage_id": stage_id},
+            }
+            cfg_a.model_config.omni_kv_config = {"connector_config": kv_a} if kv_a else None
+            cfg_b.model_config.omni_kv_config = {"connector_config": kv_b} if kv_b else None
+            assert hash_config(cfg_a) == hash_config(cfg_b), (
+                f"Unstable compile hash for {yaml_path.name} stage {stage_id}"
+            )
+            checked += 1
+    assert checked > 0
+
+
+def test_patched_empty_hf_config_preserves_compile_hash_across_launches(tmp_path):
+    """Config-less models patched via a temporary `mkdtemp` directory must not leak the random path into `hf_config`."""
+    first = OmniEngineArgs(
+        model=str(tmp_path),
+        model_arch="ChatterboxForConditionalGeneration",
+        worker_cls=AR_WORKER_CLS,
+        skip_tokenizer_init=True,
+    ).create_engine_config()
+    second = OmniEngineArgs(
+        model=str(tmp_path),
+        model_arch="ChatterboxForConditionalGeneration",
+        worker_cls=AR_WORKER_CLS,
+        skip_tokenizer_init=True,
+    ).create_engine_config()
+    assert first.model_config.hf_config.name_or_path == str(tmp_path)
+    assert hash_config(first) == hash_config(second)
 
 
 def test_compute_hash_keeps_stage_connector_settings():

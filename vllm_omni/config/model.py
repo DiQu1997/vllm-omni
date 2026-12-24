@@ -38,6 +38,33 @@ _QWEN3_OMNI_TALKER_PRODUCERS = frozenset(
     }
 )
 
+# OmniModelConfig fields that control stage topology, scheduler policy, or
+# pre-/post-runner hooks without affecting the compiled model computation graph.
+# NOTE:
+# - `duplex_max_sessions` is intentionally kept: PersonaPlexCode2Wav, MiniCPM-o
+#   4.5, and MRT3 size codec state rows and streaming audio CUDA graph batch
+#   buckets from it.
+# - `enable_sleep_mode` is intentionally kept to match upstream
+#   `ModelConfig.compile_factors()` (CuMem pool lifecycle).
+_NON_COMPILE_OMNI_FACTORS = frozenset(
+    {
+        "active_stream_window",
+        "codec_frame_rate_hz",
+        "dit_load_aware_config",
+        "has_sampling_extra_args",
+        "pooling_output_decoder",
+        "recompute_preemption",
+        "requires_full_payload_input",
+        "sampling_extra_args_keys",
+        "scheduler_window_policy",
+        "scheduling_metadata_adapter",
+        "stage_id",
+        "supports_pending_generation",
+        "supports_resumable_speech",
+        "worker_type",
+    }
+)
+
 
 def load_outer_hf_config(model_config: ModelConfig) -> PretrainedConfig:
     """Load the checkpoint config at startup, including fields upstream unwrapped."""
@@ -225,25 +252,28 @@ class OmniModelConfig(ModelConfig):
         v0.34 replaced ``ModelConfig.compute_hash``/``VllmConfig.compute_hash``
         with ``compile_factors()`` + ``vllm.config.utils.hash_config``; this
         ports the connector normalization that used to live in the removed
-        ``compute_hash`` override.
+        ``compute_hash`` override and excludes scheduler/routing-only Omni
+        fields that do not change the model computation graph.
         """
-        from vllm_omni.distributed.omni_connectors.utils.config import connector_hash_factors
+        from vllm_omni.distributed.omni_connectors.utils.config import (
+            connector_hash_factors,
+            omni_kv_hash_factors,
+        )
 
         # Remove hash factors on a copy of the object, then use the mutated copy to get the factors.
         # This is a workaround to vLLM's ModelConfig not having a clean way of changing its config
         # factors.
         hashed = copy.copy(self)
 
-        # connector config are handled here to ensure UUIDs don't cause compile cache misses
+        # Normalize connector and KV transfer configs so per-launch UUIDs and
+        # stage routing IDs do not cause compile or FlashInfer cache misses.
         hashed.stage_connector_config = connector_hash_factors(self.stage_connector_config)
-        if self.omni_kv_config and self.omni_kv_config.get("connector_config"):
-            # Create a copy of the omni kv config dict, since the hashed object is a shallow copy
-            hashed.omni_kv_config = dict(self.omni_kv_config)
-            hashed.omni_kv_config["connector_config"] = connector_hash_factors(self.omni_kv_config["connector_config"])
+        if isinstance(self.omni_kv_config, dict):
+            hashed.omni_kv_config = omni_kv_hash_factors(self.omni_kv_config)
 
         factors = super(OmniModelConfig, hashed).compile_factors()
-        # Window policies run in the scheduler and do not change the model graph.
-        factors.pop("scheduler_window_policy", None)
+        for key in _NON_COMPILE_OMNI_FACTORS:
+            factors.pop(key, None)
         return factors
 
     @property
