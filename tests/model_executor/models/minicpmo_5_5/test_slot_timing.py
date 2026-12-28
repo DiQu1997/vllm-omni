@@ -172,6 +172,19 @@ def test_time_from_another_chunk_is_reported_as_unassigned():
     assert (out[0].first_token_ns, timer.unassigned_ns) == (20, 30)
 
 
+def test_steps_in_flight_together_are_not_counted_twice():
+    """With async scheduling a step starts before the last one ends, and one more follows the stop token."""
+    out = []
+    timer = _Timer(out)
+    timer.step((LISTEN,), (0, 1, 0, 33))
+    for index, token in enumerate([SPOKEN_END, TOOL_START, CALL, NO_ACTION, STOP]):
+        timer.step((token,), (0, 1, 17 + index * 13, 27))
+    timer.step((LISTEN,), (0, 1, 82, 27), (0, 2, 1000, 33))
+    (timing,) = out
+    assert (timing.first_token_ns, timing.spoken_ns, timing.non_spoken_ns, timing.idle_ns) == (33, 11, 52, 0)
+    assert (timing.total_ns, timer.unassigned_ns) == (96, 27)
+
+
 def test_interleaved_sessions_and_other_stages_stay_separate():
     out = []
     timers = {name: _Timer(out) for name in "ab"}
