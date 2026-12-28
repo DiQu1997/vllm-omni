@@ -2854,6 +2854,58 @@ def test_miso_tts_real_shm_streaming_ordered_frames_eof_and_cleanup():
         consumer.close()
 
 
+def test_qwen3_tts_short_utterance_real_shm_keeps_first_audio_marker_and_cleanup():
+    """Regression for #13134: the terminal, not a model step, sends the only chunk of a short utterance."""
+    producer, consumer, scope = _make_real_shm_stage_pair(
+        from_stage=0,
+        to_stage=1,
+        custom_process_func_path="vllm_omni.model_executor.stage_input_processors.qwen3_tts.talker2code2wav_async_chunk",
+        producer_extra={"codec_chunk_frames": 25, "initial_codec_chunk_frames": 1},
+    )
+    req_id = "req-qwen3-tts-short"
+    ext_id = f"ext-qwen3-tts-{uuid.uuid4().hex[:8]}"
+    try:
+        consumer.register_receivers([OmniChunkRecvHandle(request_id=req_id, external_req_id=ext_id)])
+        request = _new_request(req_id, ext_id)
+        request.resumable = False
+        request.additional_information.entries["initial_codec_chunk_frames"] = SimpleNamespace(list_data=[25])
+        producer.register_request(request)
+        consumer.register_request(request)
+
+        for frame in (1, 2, 3):
+            producer.reserve_outputs([req_id])
+            producer.publish_output(
+                OmniModelRunnerOutput(
+                    req_ids=[req_id],
+                    sampled_token_ids=[[frame]],
+                    prompt_logprobs_dict={},
+                    inter_stage_outputs=[
+                        {
+                            "codes.audio": torch.full((1, 16), frame, dtype=torch.long),
+                            "meta.codec_frame_valid": torch.ones(1, dtype=torch.int8),
+                            "meta.first_audio": torch.ones(1, dtype=torch.int8),
+                        }
+                    ],
+                )
+            )
+        producer.drain_outputs()
+        assert ext_id not in producer._qwen3_tts_emitted_frames
+        producer.request_terminal({req_id})
+
+        payload, out = _wait_for_consumer_chunk(consumer, req_id)
+        assert req_id in out.chunk_finished_req_ids
+        assert payload["codes"]["audio"].tolist() == [1, 2, 3] * 16
+        assert bool(payload["meta"]["first_audio"])
+
+        assert consumer.request_terminal({req_id}) == 0
+        assert ext_id not in producer._qwen3_tts_first_audio_sent
+        assert ext_id not in producer._qwen3_tts_emitted_frames
+        _assert_shm_clean(producer, consumer, scope, [ext_id])
+    finally:
+        producer.close()
+        consumer.close()
+
+
 def test_qwen3_omni_resumable_two_segment_real_shm_streaming_and_cleanup():
     """End-to-end two-segment Qwen3-Omni resumable Talker -> SharedMemoryConnector -> Code2Wav."""
     from vllm_omni.core.sched.output import OmniChunkCommit

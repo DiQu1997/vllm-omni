@@ -331,6 +331,78 @@ def test_async_chunk_keeps_final_real_frame_when_eos_was_just_sampled():
     assert payload.codes.audio.tolist() == [1, 2, 3, 4]
 
 
+def _scalar_step(tm, output, request, finished):
+    return talker2code2wav_async_chunk(
+        transfer_manager=tm, multimodal_output=output, request=request, is_finished=finished
+    )
+
+
+def _batch_step(tm, output, request, finished):
+    [payload] = qwen3_tts_processors.talker2code2wav_async_chunk_batch(
+        transfer_manager=tm, pooling_outputs=[output], requests=[request], is_finished=[finished]
+    )
+    return payload
+
+
+def _stream_frames(step, tm, rid, *, n_frames, first_audio, **req_kwargs):
+    """Feed one Talker output per frame and return every payload sent before the finish."""
+    payloads = []
+    for value in range(1, n_frames + 1):
+        output = {
+            "codes": {"audio": torch.full((1, _Q), value)},
+            "meta": {"codec_frame_valid": torch.tensor([1]), "first_audio": torch.tensor([int(first_audio)])},
+        }
+        payload = step(tm, output, _req(rid, finished=False, **req_kwargs), False)
+        if payload is not None:
+            tm.put_req_chunk[rid] += 1
+            tm.ramp_chunk_count[rid] += 1
+            payloads.append(payload)
+    return payloads
+
+
+@pytest.mark.parametrize("step", [_scalar_step, _batch_step], ids=["scalar", "batch"])
+@pytest.mark.parametrize("first_audio", [True, False])
+@pytest.mark.parametrize(
+    ("tm_kwargs", "req_kwargs", "n_frames"),
+    [
+        ({"initial_chunk_frames": 1}, {"initial_codec_chunk_frames": 25}, 1),
+        ({"initial_chunk_frames": 1}, {"initial_codec_chunk_frames": 25}, 19),
+        ({"initial_chunk_frames": 1}, {"full_utterance_decode": True}, 30),
+        ({"chunk_ramp": [4, 8, 25]}, {}, 3),
+        ({"adaptive": True}, {}, 3),
+    ],
+    ids=["request-initial-one-frame", "request-initial", "full-utterance", "ramp", "adaptive"],
+)
+def test_finish_before_first_chunk_is_full_keeps_first_audio_marker(step, first_audio, tm_kwargs, req_kwargs, n_frames):
+    """Regression for #13134: the finishing call has no Talker output to read the marker from."""
+    tm = _tm(**tm_kwargs)
+    assert _stream_frames(step, tm, "r", n_frames=n_frames, first_audio=first_audio, **req_kwargs) == []
+
+    only_chunk = step(tm, None, _req("r", finished=True, **req_kwargs), True)
+
+    assert only_chunk.meta.finished.item()
+    assert only_chunk.codes.audio.numel() == n_frames * _Q
+    # Without the marker Code2Wav decodes frame 1 again; with a false marker it drops audio nobody sent.
+    assert bool(only_chunk.meta.first_audio) is first_audio
+
+
+def test_first_audio_marker_does_not_leak_into_next_segment():
+    tm = _tm(initial_chunk_frames=1)
+    segment_end = _req("r", finished=False, initial_codec_chunk_frames=25)
+    segment_end.is_segment_finished = True
+
+    assert _stream_frames(_scalar_step, tm, "r", n_frames=3, first_audio=True, initial_codec_chunk_frames=25) == []
+    first_segment = _scalar_step(tm, None, segment_end, True)
+    assert first_segment.meta.first_audio.item()
+
+    # The data plane drops the buffered frames at a segment boundary.
+    tm.code_prompt_token_ids.pop("r")
+    assert _stream_frames(_scalar_step, tm, "r", n_frames=3, first_audio=False, initial_codec_chunk_frames=25) == []
+    second_segment = _scalar_step(tm, None, segment_end, True)
+    assert second_segment.codes.audio.numel() == 3 * _Q
+    assert second_segment.meta.first_audio is None
+
+
 def test_async_chunk_batch_matches_scalar_payloads_and_state():
     batch_builder = getattr(qwen3_tts_processors, "talker2code2wav_async_chunk_batch", None)
     assert callable(batch_builder), "Qwen3-TTS must provide the native MRv2 batch payload builder"

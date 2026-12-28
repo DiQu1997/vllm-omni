@@ -154,6 +154,27 @@ def _should_append_async_frame(
     return bool(frame.any().item())
 
 
+def _request_state(transfer_manager: Any, attr_name: str) -> dict[str, Any]:
+    """Return a per-request dict that the connector runtime clears when a request ends."""
+    get_state = getattr(transfer_manager, "get_processor_request_state", None)
+    if callable(get_state):
+        return get_state(attr_name)
+    state = getattr(transfer_manager, attr_name, None)
+    if state is None:
+        state = {}
+        setattr(transfer_manager, attr_name, state)
+    return state
+
+
+def _marks_first_audio(multimodal_output: OmniPayload | dict[str, Any]) -> bool:
+    """Whether this step reports that the Talker delivered frame 1 itself."""
+    meta = multimodal_output.get("meta", {})
+    first_audio = meta.get("first_audio", False) if isinstance(meta, Mapping) else False
+    if isinstance(first_audio, torch.Tensor):
+        return bool(first_audio.numel() and first_audio.reshape(-1)[-1].item())
+    return bool(first_audio)
+
+
 def _append_tensor_frame(transfer_manager: Any, request_id: str, frame: torch.Tensor) -> None:
     transfer_manager.code_prompt_token_ids[request_id].append(frame.detach().to(torch.long).reshape(-1).contiguous())
 
@@ -194,8 +215,16 @@ def talker2code2wav_async_chunk(
     if request_payload is None:
         request_payload = {}
         transfer_manager.request_payload = request_payload
+    emitted_frames = _request_state(transfer_manager, "_qwen3_tts_emitted_frames")
+    # Code2Wav reads the marker from the first chunk only. The finishing call
+    # has no model output, so when it flushes that chunk the marker must come
+    # from an earlier step (#13134).
+    first_audio_sent = _request_state(transfer_manager, "_qwen3_tts_first_audio_sent")
 
     if isinstance(multimodal_output, Mapping):
+        awaiting_marker = request_id not in emitted_frames and request_id not in first_audio_sent
+        if awaiting_marker and _marks_first_audio(multimodal_output):
+            first_audio_sent[request_id] = True
         frame = _extract_last_frame(multimodal_output)
         if frame is not None and _should_append_async_frame(multimodal_output, frame):
             _append_tensor_frame(transfer_manager, request_id, frame)
@@ -286,18 +315,11 @@ def talker2code2wav_async_chunk(
         )
         initial_chunk_size = chunk_size
     length = len(transfer_manager.code_prompt_token_ids[request_id])
-    get_state = getattr(transfer_manager, "get_processor_request_state", None)
-    if callable(get_state):
-        emitted_frames = get_state("_qwen3_tts_emitted_frames")
-    else:
-        emitted_frames = getattr(transfer_manager, "_qwen3_tts_emitted_frames", None)
-        if emitted_frames is None:
-            emitted_frames = {}
-            transfer_manager._qwen3_tts_emitted_frames = emitted_frames
 
     def _finish_empty() -> OmniPayloadStruct:
         if segment_finished:
             emitted_frames.pop(request_id, None)
+            first_audio_sent.pop(request_id, None)
         return _empty_finished_async_chunk(request_id, request)
 
     if request_id in emitted_frames and length <= emitted_frames[request_id]:
@@ -472,11 +494,7 @@ def talker2code2wav_async_chunk(
         left_context_size=left_context_size,
         finished=torch.tensor(finished, dtype=torch.bool),
     )
-    source_meta = multimodal_output.get("meta", {}) if isinstance(multimodal_output, Mapping) else {}
-    first_audio = source_meta.get("first_audio", False)
-    if isinstance(first_audio, torch.Tensor):
-        first_audio = bool(first_audio.numel() and first_audio.reshape(-1)[-1].item())
-    if first_audio:
+    if request_id in first_audio_sent:
         meta.first_audio = torch.tensor(True, dtype=torch.bool)
     if ref_context_size > 0 and ref_context_request_id is not None:
         meta.ref_context_size = ref_context_size
@@ -489,6 +507,7 @@ def talker2code2wav_async_chunk(
 
     if segment_finished:
         emitted_frames.pop(request_id, None)
+        first_audio_sent.pop(request_id, None)
     else:
         emitted_frames[request_id] = length
     return OmniPayloadStruct(
