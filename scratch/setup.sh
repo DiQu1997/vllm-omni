@@ -1,6 +1,7 @@
 #!/bin/bash
 # One-shot setup on a fresh Colab GPU runtime. Logs go to /content/setup.log and /content/serve.log.
 set -ex
+unset ${!UV_@}  # Colab points uv at the system Python
 nvidia-smi
 df -h /content /dev/shm
 pip install -q uv
