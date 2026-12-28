@@ -94,12 +94,12 @@ def load(model, deploy="minicpmo_4_5_trace_test.yaml", **kwargs):
 
 
 def clips(model, seconds=20):
-    """Speech of the checkpoint's own duplex demo videos, then silence to leave room for the reply."""
+    """Speech from the checkpoint's own sample files, then silence to leave room for the reply."""
     out = []
-    for name in ("omni_duplex1.mp4", "omni_duplex2.mp4", "Skiing.mp4"):
+    for name in ("omni_duplex1.mp4", "Skiing.mp4", "audio_cases/minicpm_assistant__000_assistant_audio.wav", "bajie.wav", "nezha.wav", "sunwukong.wav"):
         command = ["ffmpeg", "-v", "error", "-i", str(Path(model) / "assets" / name), "-ac", "1", "-ar", str(RATE), "-f", "s16le", "-"]
         pcm = subprocess.run(command, capture_output=True, check=True).stdout
-        for offset in range(0, len(pcm) - 8 * RATE * 2, seconds * RATE * 2):
+        for offset in range(0, len(pcm) - 5 * RATE * 2, seconds * RATE * 2):
             out.append(pcm[offset : offset + seconds * RATE * 2] + bytes(6 * RATE * 2))
     return out
 

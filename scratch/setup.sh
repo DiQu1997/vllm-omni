@@ -12,7 +12,7 @@ cd /content/vllm-omni
 uv pip install -q vllm==0.36.0 --index-strategy unsafe-first-match \
   --extra-index-url https://wheels.vllm.ai/770a0d5eab903ce8c34f7fd24334cb190dabae94/cu132 \
   --extra-index-url https://download.pytorch.org/whl/cu132
-VLLM_OMNI_TARGET_DEVICE=cuda SETUPTOOLS_SCM_PRETEND_VERSION=0.36.0.dev0 uv pip install -q -e .
+VLLM_OMNI_TARGET_DEVICE=cuda SETUPTOOLS_SCM_PRETEND_VERSION=0.36.0.dev0 uv pip install -q -e . step-audio2==1.0.0
 python -c "import torch, vllm; print('torch', torch.__version__, torch.version.cuda, torch.cuda.get_device_name(0), 'vllm', vllm.__version__)"
 wait
 echo SETUP_OK
