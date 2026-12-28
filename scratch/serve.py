@@ -5,11 +5,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
 
-async def serve(model):
+async def serve(model, *deploy):
     import scratch.trace_check as t
 
     begin = time.monotonic()
-    omni = t.load(model, stage_init_timeout=1500, init_timeout=1800)
+    omni = t.load(model, *deploy, stage_init_timeout=1500, init_timeout=1800)
     print(f"READY after {time.monotonic() - begin:.0f} s", flush=True)
     commands, seen = Path("/content/cmd"), set()
     commands.mkdir(exist_ok=True)
@@ -32,4 +32,4 @@ async def serve(model):
 
 
 if __name__ == "__main__":
-    asyncio.run(serve(sys.argv[1]))
+    asyncio.run(serve(*sys.argv[1:]))

@@ -1,0 +1,39 @@
+# Temporary: the trace test on one 40 GB GPU (audio only, at most 8 sessions).
+base_config: minicpmo_4_5.yaml
+duplex_session:
+  max_sessions: 8
+  collect_stats: true
+
+platforms:
+  cuda:
+    connectors:
+      connector_of_shared_memory:
+        extra:
+          micro_batch_size: 4
+          code2wav_encoder_graph_rows: 4
+          code2wav_encoder_max_graphs: 12
+          hift_graph_continuation_frames: [3, 34]
+          hift_graph_capture_batch_sizes: [1, 2, 4]
+          cfm_max_graphs: 8
+          token2wav_setup_cache_size: 4
+          token2wav_runtime_prompt_cache_size: 4
+          ref_setup_batch_size: 1
+    stages:
+      - stage_id: 0
+        max_num_seqs: 8
+        max_model_len: 8192
+        max_num_batched_tokens: 8192
+        gpu_memory_utilization: 0.55
+        kv_cache_memory_bytes: 3221225472
+        skip_mm_profiling: true
+        hf_overrides_defaults:
+          vision_cuda_graph: false
+      - stage_id: 1
+        max_num_seqs: 8
+        gpu_memory_utilization: 0.1
+        kv_cache_memory_bytes: 1610612736
+      - stage_id: 2
+        num_replicas: 1
+        devices: "0"
+        max_num_seqs: 8
+        gpu_memory_utilization: 0.15

@@ -85,11 +85,11 @@ def install():
     DuplexSessionRunner._trace_check = True
 
 
-def load(model, **kwargs):
+def load(model, deploy="minicpmo_4_5_trace_test.yaml", **kwargs):
     from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 
     install()
-    config = Path(__file__).parents[1] / "vllm_omni/deploy/minicpmo_4_5_trace_test.yaml"
+    config = Path(__file__).parents[1] / "vllm_omni/deploy" / deploy
     return DuplexOmni(model=model, trust_remote_code=True, deploy_config=str(config), **kwargs)
 
 
