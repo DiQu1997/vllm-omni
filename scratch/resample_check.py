@@ -83,3 +83,15 @@ async def run(omni, model, label):
             row = results[name][index]
             print("  ", index, f"{name:9}", row["decisions"], row["last_end_us"], row["text"][:90], flush=True)
     Path(f"/content/resample_{label}.json").write_text(json.dumps(results, ensure_ascii=False, indent=1))
+
+
+async def one_by_one(omni, model, label, indexes=(0, 1, 3, 5, 7)):
+    """One session at a time: replies repeat exactly only when nothing else shares the batch."""
+    pool, results = clips(model), {}
+    await talk(omni, model, one_piece(pool[0]), 16_000, 320)
+    for index in indexes:
+        rows = results[index] = {"16k": await talk(omni, model, one_piece(pool[index]), 16_000, 320), "48k": await talk(omni, model, pool[index], RATE, 1024)}
+        print("RESAMPLE", label, index, *(f"same_{key}={rows['16k'][key] == rows['48k'][key]}" for key in ("decisions", "text")), flush=True)
+        for name, row in rows.items():
+            print("  ", name, row["decisions"], row["last_end_us"], "errors", row["errors"], row["text"][:200], flush=True)
+    Path(f"/content/resample_{label}.json").write_text(json.dumps(results, ensure_ascii=False, indent=1))
