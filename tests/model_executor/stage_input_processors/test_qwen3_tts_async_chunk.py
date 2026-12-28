@@ -382,7 +382,6 @@ def test_finish_before_first_chunk_is_full_keeps_first_audio_marker(step, first_
 
     assert only_chunk.meta.finished.item()
     assert only_chunk.codes.audio.numel() == n_frames * _Q
-    # Without the marker Code2Wav decodes frame 1 again; with a false marker it drops audio nobody sent.
     assert bool(only_chunk.meta.first_audio) is first_audio
 
 
@@ -395,7 +394,6 @@ def test_first_audio_marker_does_not_leak_into_next_segment():
     first_segment = _scalar_step(tm, None, segment_end, True)
     assert first_segment.meta.first_audio.item()
 
-    # The data plane drops the buffered frames at a segment boundary.
     tm.code_prompt_token_ids.pop("r")
     assert _stream_frames(_scalar_step, tm, "r", n_frames=3, first_audio=False, initial_codec_chunk_frames=25) == []
     second_segment = _scalar_step(tm, None, segment_end, True)

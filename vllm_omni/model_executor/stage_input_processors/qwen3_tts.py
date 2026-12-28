@@ -216,9 +216,6 @@ def talker2code2wav_async_chunk(
         request_payload = {}
         transfer_manager.request_payload = request_payload
     emitted_frames = _request_state(transfer_manager, "_qwen3_tts_emitted_frames")
-    # Code2Wav reads the marker from the first chunk only. The finishing call
-    # has no model output, so when it flushes that chunk the marker must come
-    # from an earlier step (#13134).
     first_audio_sent = _request_state(transfer_manager, "_qwen3_tts_first_audio_sent")
 
     if isinstance(multimodal_output, Mapping):
