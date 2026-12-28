@@ -3,7 +3,7 @@
 load() starts the engine once; run() can be repeated. Sessions stream recorded conversations in real time.
 Each concurrency level alternates rounds with the hooks off and on, then one round uses a queue that is too small.
 """
-import asyncio, json, queue, statistics, subprocess, threading, time
+import asyncio, hashlib, json, queue, statistics, subprocess, threading, time
 from collections import Counter, defaultdict
 from dataclasses import asdict
 from functools import partial
@@ -61,6 +61,7 @@ class Collector:
 class State:
     collector = None
     work_ns = []
+    stats = True
 
 
 def install():
@@ -85,6 +86,22 @@ def install():
     DuplexSessionRunner._trace_check = True
 
 
+def install_stats_switch():
+    """Let a round open its sessions as if ``collect_stats`` were off."""
+    from vllm_omni.engine.duplex.session.manager import DuplexSessionManager
+
+    if getattr(DuplexSessionManager, "_trace_check", False):
+        return
+    ledger = DuplexSessionManager._session_perf_ledger
+    DuplexSessionManager._session_perf_ledger = lambda self: ledger(self) if State.stats else None
+    DuplexSessionManager._trace_check = True
+
+
+def orchestrator_cpu_s():
+    thread = next(t for t in threading.enumerate() if t.name == "orchestrator")
+    return time.clock_gettime(time.pthread_getcpuclockid(thread.ident))
+
+
 def load(model, deploy="minicpmo_4_5_trace_test.yaml", **kwargs):
     from vllm_omni.entrypoints.duplex_omni import DuplexOmni
 
@@ -104,17 +121,20 @@ def clips(model, seconds=20):
     return out
 
 
-async def talk(omni, model, pcm):
+async def talk(omni, model, pcm, *, stats=True, cancel_after_s=None):
     from vllm_omni.clients.duplex import EventCollector, acknowledge_collected_playback
     from vllm_omni.clients.inline_duplex import InlineDuplexClient
     from vllm_omni.clients.minicpmo_4_5 import create_duplex_session_config
 
     config = create_duplex_session_config(extra_body={"unit_receipts": True})
     client, events, sent, receipts = InlineDuplexClient(omni, model=model, config=config), EventCollector(), [], []
+    first_audio = asyncio.Event()
 
     async def listen():
         async for event in client.events():
             events.add(event)
+            if event.type == "response.output_audio.delta":
+                first_audio.set()
             if event.type == "input_audio_buffer.unit_done":
                 receipts.append((event.raw["audio_end_us"], event.raw["decision"], time.monotonic()))
 
@@ -124,9 +144,16 @@ async def talk(omni, model, pcm):
             await asyncio.sleep(0.25)
             await acknowledge_collected_playback(client, events, acknowledged_bytes=done)
 
+    async def cancel():
+        await first_audio.wait()
+        await asyncio.sleep(cancel_after_s)
+        await client.cancel_response()
+
     async with client:
         session_id = client.session_info["id"]
         tasks = [asyncio.create_task(listen()), asyncio.create_task(acknowledge())]
+        if cancel_after_s is not None:
+            tasks.append(asyncio.create_task(cancel()))
         step, begin = CHUNK_MS * RATE // 1000 * 2, time.monotonic()
         for offset in range(0, len(pcm), step):
             await client.append_audio(pcm[offset : offset + step])
@@ -137,8 +164,9 @@ async def talk(omni, model, pcm):
             await asyncio.sleep(1.0)
             if len(events.events) == count:
                 break
-        stats = await client.get_session_stats()
-        tasks[1].cancel()
+        stats = await client.get_session_stats() if stats else {}
+        for task in tasks[1:]:
+            task.cancel()
     tasks[0].cancel()
     latency = []
     for end_us, decision, received in receipts:
@@ -146,6 +174,7 @@ async def talk(omni, model, pcm):
     audio_s = sum(len(events.audio_bytes(r)) for r in events.response_ids) / 48_000
     return {"session": session_id, "receipts": [r[:2] for r in receipts], "latency": latency, "stats": stats,
             "errors": [e.get("error", e) for e in events.errors()], "reply_audio_s": round(audio_s, 1),
+            "full_text": [events.response_text(r) for r in events.response_ids],
             "text": [events.response_text(r)[:60] for r in events.response_ids][:3]}
 
 
@@ -191,15 +220,16 @@ def check(sessions, traces, runners):
             for row in rows:
                 for epoch, seq, start, duration in row.spans:
                     by_chunk[epoch, seq][stage].append((start, start + duration))
-        for row in receipts[name]:
+        result["epochs"] = max([result["epochs"], *(row.spans[-1][0] for (owner, _), rows in steps.items() if owner == name for row in rows)])
+        for row, (_, decision) in zip(receipts[name], session["receipts"]):
             mapping = mappings.get((name, row.unit_seq))
             if mapping is None or mapping.perf_chunk is None:
-                result["receipts_without_chunk"] += 1
+                result[f"receipts_without_chunk/{decision}"] += 1
                 continue
             chunk = tuple(mapping.perf_chunk)
             spans = by_chunk[chunk].get(0)
             if not spans:
-                result["receipts_without_stage0_steps"] += 1
+                result[f"receipts_without_stage0_steps/{decision}"] += 1
                 continue
             result["receipts_joined_to_steps"] += 1
             rows = [r for r in steps[name, 0] if tuple(r.spans[-1][:2]) == chunk]
@@ -222,13 +252,16 @@ def percentile(values, q):
     return round(values[min(len(values) - 1, int(q * len(values)))], 2) if values else None
 
 
-async def round_(omni, model, pcms, *, trace, path=None, **collector):
-    State.collector, State.work_ns = Collector(path, **collector) if trace else None, []
-    active, begin = State.collector, time.monotonic()
-    sessions = await asyncio.gather(*(talk(omni, model, pcm) for pcm in pcms))
-    wall = time.monotonic() - begin
-    State.collector = None
-    out = {"n": len(pcms), "trace": trace, "wall_s": round(wall, 1), "errors": sum(len(s["errors"]) for s in sessions),
+async def round_(omni, model, pcms, *, trace, path=None, stats=True, cancel_after_s=None, **collector):
+    install_stats_switch()
+    State.collector, State.work_ns, State.stats = Collector(path, **collector) if trace else None, [], stats
+    active, begin, cpu = State.collector, time.monotonic(), orchestrator_cpu_s()
+    sessions = await asyncio.gather(*(talk(omni, model, pcm, stats=stats, cancel_after_s=cancel_after_s) for pcm in pcms))
+    wall, cpu = time.monotonic() - begin, orchestrator_cpu_s() - cpu
+    State.collector, State.stats = None, True
+    out = {"n": len(pcms), "trace": trace, "stats": stats, "wall_s": round(wall, 1), "orchestrator_cpu_s": round(cpu, 3),
+           "decisions": dict(Counter(r[1] for s in sessions for r in s["receipts"])),
+           "text_hash": hashlib.sha256(json.dumps([s["full_text"] for s in sessions]).encode()).hexdigest()[:10], "errors": sum(len(s["errors"]) for s in sessions),
            "first_errors": [e for s in sessions for e in s["errors"]][:2], "reply_audio_s": [s["reply_audio_s"] for s in sessions],
            "receipts": sum(len(s["receipts"]) for s in sessions), "work_calls": len(State.work_ns),
            "work_us_p50": (percentile(State.work_ns, 0.5) or 0) / 1000, "work_us_p99": (percentile(State.work_ns, 0.99) or 0) / 1000,
@@ -270,3 +303,28 @@ async def run(omni, model, levels=(1, 4, 8), repeats=2, out="/content/trace_resu
     Path(out).write_text(json.dumps({"rounds": results, "latency": summary}, ensure_ascii=False, indent=1))
     print("SUMMARY", json.dumps(summary, indent=1), flush=True)
     return results, summary
+
+
+async def compare(omni, model, levels=(1, 8), repeats=3, seconds=20):
+    """Rotate three modes in one engine: nothing measured, stage times only, stage times plus all three hooks."""
+    pool, modes = clips(model, seconds), {"off": (False, False), "stats": (False, True), "hooks": (True, True)}
+    order, latencies, cpu = list(modes), defaultdict(list), defaultdict(list)
+    for n in levels:
+        pcms = [pool[i % len(pool)] for i in range(n)]
+        for repeat in range(repeats):
+            for mode in order[repeat % 3 :] + order[: repeat % 3]:
+                trace, stats = modes[mode]
+                result, raw = await round_(omni, model, pcms, trace=trace, stats=stats, path=f"/content/compare_{n}_{repeat}.jsonl")
+                print(json.dumps({"mode": mode, **result}, ensure_ascii=False), flush=True)
+                cpu[f"{n}|{mode}"].append(result["orchestrator_cpu_s"])
+                for decision, values in raw.items():
+                    latencies[f"{n}|{decision}|{mode}"] += values
+    summary = {key: {"units": len(v), "p50_ms": percentile(v, 0.5), "p95_ms": percentile(v, 0.95)} for key, v in sorted(latencies.items())}
+    print("COMPARE", json.dumps({"latency": summary, "orchestrator_cpu_s": cpu}, indent=1), flush=True)
+
+
+async def cancelled(omni, model, n=4, seconds=20):
+    """Cancel each reply shortly after it starts, while the user audio goes on."""
+    pool = clips(model, seconds)
+    result, _ = await round_(omni, model, pool[:n], trace=True, cancel_after_s=1.5, path="/content/trace_cancel.jsonl")
+    print("CANCEL", json.dumps(result, ensure_ascii=False, indent=1), flush=True)
