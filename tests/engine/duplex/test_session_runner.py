@@ -382,6 +382,30 @@ async def test_append_trace_follows_the_clock_across_a_buffered_input() -> None:
 
 
 @pytest.mark.asyncio
+async def test_append_trace_maps_each_unit_of_a_split_commit(monkeypatch: pytest.MonkeyPatch) -> None:
+    plugin = AbortOnCancelPlugin(_fake_encode_audio)
+
+    def split(payload, runtime_config):
+        prefix = {key: value for key, value in payload.items() if key not in {"final", "realtime_item_id"}}
+        return [prefix], payload
+
+    monkeypatch.setattr(plugin, "split_committed_audio", split)
+    h = await open_harness(
+        plugin=plugin,
+        extra_body={"unit_receipts": True},
+        runtime_config=DuplexSessionRuntimeConfig(collect_stats=True),
+    )
+    try:
+        rows: list[AppendMapping] = []
+        h.runner.model.on_append_mapping = rows.append
+        await h.run(append_audio(samples=8000))
+        await h.run(commands.Commit(create_response=True))
+        assert rows == [AppendMapping(SESSION_ID, 0, 1, 1, (0, 1)), AppendMapping(SESSION_ID, 0, 2, 2, (0, 2))]
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
 async def test_session_stats_report_each_chunks_stage_work_and_audio_by_turn() -> None:
     from vllm_omni.benchmarks.duplex_session_metrics import session_stats_turn_metrics
 
