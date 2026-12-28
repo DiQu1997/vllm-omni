@@ -69,6 +69,18 @@ class ToolProtocol:
         self.abort = slots.abort
         self.budget_reached = slots.budget_reached
         self.listen = self.token("<|listen|>")
+        self.speak = self.token("<|speak|>")
+        self.controls = frozenset(
+            (
+                slots.spoken_end,
+                slots.non_spoken_start,
+                slots.non_spoken_end,
+                slots.budget_reached,
+                slots.abort,
+                *slots.terminators,
+                self.speak,
+            )
+        )
         self.turn_end = self.token("<|turn_eos|>")
         self.spoken_boundaries = frozenset(
             self.token(t)
@@ -81,6 +93,7 @@ class ToolProtocol:
                 "</unit>",
             )
         )
+        self.controls |= self.spoken_boundaries | {self.turn_end}
 
     def parse_unit(self, ids: Sequence[int]) -> ToolUnit | None:
         return parse_unit(
