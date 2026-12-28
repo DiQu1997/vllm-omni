@@ -2795,12 +2795,14 @@ class DuplexSessionRunner:
                 on_append_accepted=None,
                 on_item_refusal=None,
             )
-            await self._launch_append(part, clock_unit=reserve_unit(duration, turn), yield_to_loop=False)
+            clock_unit = reserve_unit(duration, turn)
+            part.clock_unit_seq = clock_unit.seq if clock_unit is not None else None
+            await self._launch_append(part, clock_unit=clock_unit, yield_to_loop=False)
             remaining_us -= duration
             turn = None
-        return await self._launch_append(
-            attempt, clock_unit=reserve_unit(remaining_us, turn), silence_continuation=silence_continuation
-        )
+        clock_unit = reserve_unit(remaining_us, turn)
+        attempt.clock_unit_seq = clock_unit.seq if clock_unit is not None else None
+        return await self._launch_append(attempt, clock_unit=clock_unit, silence_continuation=silence_continuation)
 
     async def _launch_append(
         self,
