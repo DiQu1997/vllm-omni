@@ -50,11 +50,14 @@ class SlotTimer:
     """Consume one tool session's ``StageStepTrace`` records and emit a ``SlotTiming`` per finished unit.
 
     Units of a session without tools have no slots, so such a session needs no
-    timer. Call ``close`` when the session ends.
+    timer. Call ``close`` when the session ends. A bounded queue between the runner
+    and the timer can lose records. ``lost_records`` counts them.
 
     ``incomplete_units`` counts units that emit nothing because their records are
     not a whole unit: cancelled ones, and those with a gap in ``record_seq``. A gap
     between two units also counts the later one, whose first record may be missing.
+    A unit that lost all its records is never seen, so this is a lower bound if
+    ``lost_records`` is not 0.
     ``unsplit_units`` counts units with a step that crossed a phase boundary, whose
     time therefore has no single phase. ``unassigned_ns`` is step time reported
     with a later chunk's output, which no unit includes.
@@ -67,6 +70,7 @@ class SlotTimer:
         self._steps: list[tuple[tuple[int, ...], list[tuple[int, int]]]] = []
         self._next_record = 0
         self._has_gap = False
+        self.lost_records = 0
         self.incomplete_units = 0
         self.unsplit_units = 0
         self.unassigned_ns = 0
@@ -76,9 +80,10 @@ class SlotTimer:
             return
         chunk = step.spans[-1][:2]
         if chunk != self._chunk:
-            self.close()
+            self._leave_unit()
             self._chunk = chunk
         self._has_gap |= step.record_seq != self._next_record
+        self.lost_records += max(0, step.record_seq - self._next_record)
         self._next_record = step.record_seq + 1
         spans = [(start, start + duration) for *row, start, duration in step.spans if tuple(row) == chunk]
         self.unassigned_ns += sum(duration for *row, _, duration in step.spans if tuple(row) != chunk)
@@ -91,9 +96,21 @@ class SlotTimer:
             else:
                 self._finish(step.session_id, chunk, steps)
 
-    def close(self) -> None:
-        """Count the unit in progress, if it produced any token, as incomplete."""
-        self.incomplete_units += any(tokens for tokens, _ in self._steps)
+    def close(self, last_record: int | None = None) -> None:
+        """Count the unit in progress, if it produced any token, as incomplete.
+
+        Records lost at the end of the session leave no gap. If a queue feeds the
+        timer, note each Stage 0 ``record_seq`` before the enqueue, drain the queue,
+        and pass the last number here. Lost records then count as one more
+        incomplete unit, even if no unit is in progress.
+        """
+        lost = 0 if last_record is None else max(0, last_record + 1 - self._next_record)
+        self.lost_records += lost
+        self._next_record += lost
+        self._leave_unit(cut=lost > 0)
+
+    def _leave_unit(self, cut: bool = False) -> None:
+        self.incomplete_units += cut or any(tokens for tokens, _ in self._steps)
         self._chunk, self._steps, self._has_gap = None, [], False
 
     def _finish(self, session_id: str, chunk: tuple[int, int], steps) -> None:

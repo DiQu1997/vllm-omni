@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from vllm_omni.engine.duplex.session.perf_ledger import StageStepTrace
-from vllm_omni.model_executor.models.minicpmo_5_5.duplex.slot_timing import SlotTimer
+from vllm_omni.model_executor.models.minicpmo_5_5.duplex.slot_timing import SlotTimer, SlotTiming
 from vllm_omni.model_executor.models.minicpmo_5_5.duplex.units import parse_unit
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -33,10 +33,12 @@ class _Timer(SlotTimer):
 
     def __init__(self, out, lost=()):
         super().__init__(PROTOCOL, out.append)
-        self._numbers, self._lost = defaultdict(count), lost
+        self._numbers: defaultdict[int, count[int]] = defaultdict(count)
+        self._lost = lost
+        self.offered: dict[int, int] = {}
 
     def step(self, tokens, *spans, stage_id=0, session_id="s"):
-        record_seq = next(self._numbers[stage_id])
+        record_seq = self.offered[stage_id] = next(self._numbers[stage_id])
         if stage_id != 0 or record_seq not in self._lost:
             self.add(StageStepTrace(session_id, stage_id, record_seq, tokens, spans))
 
@@ -51,7 +53,7 @@ def _feed(timer, ids, *, chunk=(0, 1), session_id="s", first=100, step=10, gaps=
 
 
 def _one(ids, **kwargs):
-    out = []
+    out: list[SlotTiming] = []
     timer = _Timer(out)
     end = _feed(timer, ids, **kwargs)
     (timing,) = out
@@ -114,7 +116,7 @@ def test_waiting_between_steps_is_not_charged_to_a_slot():
 
 
 def test_a_slow_step_counts_where_it_happened():
-    out = []
+    out: list[SlotTiming] = []
     timer = _Timer(out)
     start = 0
     for token, duration in [(LISTEN, 50), (SPOKEN_END, 5), (TOOL_START, 5), (CALL, 400), (NO_ACTION, 5), (STOP, 5)]:
@@ -124,7 +126,7 @@ def test_a_slow_step_counts_where_it_happened():
 
 
 def test_input_work_before_the_first_token_belongs_to_the_first_phase():
-    out = []
+    out: list[SlotTiming] = []
     timer = _Timer(out)
     timer.step((LISTEN,), (0, 1, 0, 30), (0, 1, 40, 60))
     _feed(timer, [SPOKEN_END, TOOL_START, NO_ACTION, STOP], first=10, start=100)
@@ -132,7 +134,7 @@ def test_input_work_before_the_first_token_belongs_to_the_first_phase():
 
 
 def test_a_cancelled_unit_is_counted_and_does_not_leak_into_the_next():
-    out = []
+    out: list[SlotTiming] = []
     timer = _Timer(out)
     _feed(timer, [SPEAK, SPEECH, SPEECH], chunk=(0, 2))
     _feed(timer, [LISTEN, SPOKEN_END, TOOL_START, NO_ACTION, STOP], chunk=(1, 1), start=500)
@@ -149,7 +151,7 @@ def test_a_unit_cut_off_by_the_end_of_the_session_is_counted_once():
 
 
 def test_a_record_without_tokens_after_a_finished_unit_is_not_an_incomplete_unit():
-    out = []
+    out: list[SlotTiming] = []
     timer = _Timer(out)
     end = _feed(timer, [LISTEN, SPOKEN_END, TOOL_START, NO_ACTION, STOP])
     timer.step((), (0, 1, end, 5))
@@ -158,14 +160,14 @@ def test_a_record_without_tokens_after_a_finished_unit_is_not_an_incomplete_unit
 
 
 def test_a_unit_that_lost_its_decision_token_is_not_reported():
-    out = []
+    out: list[SlotTiming] = []
     timer = _Timer(out)
     _feed(timer, [SPEECH, SPEECH, CHUNK_EOS, SPOKEN_END, TOOL_START, NO_ACTION, STOP])
     assert (out, timer.incomplete_units) == ([], 1)
 
 
 def test_time_from_another_chunk_is_reported_as_unassigned():
-    out = []
+    out: list[SlotTiming] = []
     timer = _Timer(out)
     timer.step((LISTEN,), (0, 1, 0, 30), (0, 2, 30, 20))
     _feed(timer, [SPOKEN_END, TOOL_START, NO_ACTION, STOP], chunk=(0, 2), first=10, start=50)
@@ -174,7 +176,7 @@ def test_time_from_another_chunk_is_reported_as_unassigned():
 
 def test_steps_in_flight_together_are_not_counted_twice():
     """With async scheduling a step starts before the last one ends, and one more follows the stop token."""
-    out = []
+    out: list[SlotTiming] = []
     timer = _Timer(out)
     timer.step((LISTEN,), (0, 1, 0, 33))
     for index, token in enumerate([SPOKEN_END, TOOL_START, CALL, NO_ACTION, STOP]):
@@ -186,7 +188,7 @@ def test_steps_in_flight_together_are_not_counted_twice():
 
 
 def test_interleaved_sessions_and_other_stages_stay_separate():
-    out = []
+    out: list[SlotTiming] = []
     timers = {name: _Timer(out) for name in "ab"}
     units = {"a": [LISTEN, SPOKEN_END, TOOL_START, CALL, NO_ACTION, STOP], "b": [SPEAK, SPEECH, CHUNK_EOS]}
     units["b"] += [SPOKEN_END, TOOL_START, STOP]
@@ -198,7 +200,7 @@ def test_interleaved_sessions_and_other_stages_stay_separate():
 
 
 def test_a_step_that_crosses_slots_is_reported_instead_of_guessed():
-    out = []
+    out: list[SlotTiming] = []
     timer = _Timer(out)
     for index, tokens in enumerate([(LISTEN,), (SPOKEN_END, TOOL_START), (NO_ACTION, STOP)]):
         timer.step(tokens, (0, 1, index * 10, 10))
@@ -209,7 +211,7 @@ def test_a_step_that_crosses_slots_is_reported_instead_of_guessed():
 def test_a_unit_that_lost_any_record_is_left_out(lost):
     """If the end marker is lost, the next unit is left out too: its own first record may be missing as well."""
     ids = [SPEAK, SPEECH, SPEECH, CHUNK_EOS, SPOKEN_END, TOOL_START, CALL, CALL, CALL, NO_ACTION, STOP]
-    out = []
+    out: list[SlotTiming] = []
     hit, other = _Timer(out, lost={lost}), _Timer(out)
     for seq in 1, 2, 3:
         _feed(hit, ids, chunk=(0, seq), session_id="hit")
@@ -218,4 +220,22 @@ def test_a_unit_that_lost_any_record_is_left_out(lost):
     intact = [3] if lost == len(ids) - 1 else [2, 3]
     assert rows == {"hit": intact, "other": [1, 2, 3]}
     assert (hit.incomplete_units, other.incomplete_units) == (3 - len(intact), 0)
+    assert (hit.lost_records, other.lost_records) == (1, 0)
     assert {(t.spoken_ns, t.idle_ns) for t in out} == {(40, 0)}
+
+
+@pytest.mark.parametrize("first_lost", [6, 7, 11])
+def test_records_lost_at_the_end_are_counted(first_lost):
+    """They leave no gap. If the whole last unit is lost, only the last number offered shows it."""
+    ids = [LISTEN, SPOKEN_END, TOOL_START, CALL, NO_ACTION, STOP]
+    out: list[SlotTiming] = []
+    hit, other = _Timer(out, lost=range(first_lost, 12)), _Timer(out)
+    for name, timer in ("hit", hit), ("other", other):
+        for seq in 1, 2:
+            _feed(timer, ids, chunk=(0, seq), session_id=name)
+            timer.step((SPEECH,), (0, seq, 0, 5), stage_id=1, session_id=name)
+        for _ in range(2):
+            timer.close(timer.offered[0])
+    assert [(t.session_id, t.perf_chunk[1]) for t in out] == [("hit", 1), ("other", 1), ("other", 2)]
+    assert (hit.incomplete_units, hit.lost_records) == (1, 12 - first_lost)
+    assert (other.incomplete_units, other.lost_records) == (0, 0)
