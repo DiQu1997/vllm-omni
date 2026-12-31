@@ -2252,11 +2252,13 @@ class DuplexSessionRunner:
             for index, ((segment, vad_result), release) in enumerate(zip(detected, releases)):
                 if (
                     vad_result is not None
-                    and not session.capabilities.supports_core_resumable_request
                     and not client_force_listen
+                    and not (self._session_auto_responds() and session.capabilities.supports_core_resumable_request)
                 ):
-                    # VAD's force_listen hint controls native model decoding. Committed
-                    # turn models already buffer speech; it must not suppress barge-in.
+                    # VAD's force_listen hint keeps a model that decodes each unit as it
+                    # arrives listening while the user speaks. A session that decodes only
+                    # committed turns would take it for the client's own: no barge-in, and
+                    # a forced listen instead of an answer to the committed turn.
                     segment.pop("force_listen", None)
                 await self._append_detected_audio(
                     segment,

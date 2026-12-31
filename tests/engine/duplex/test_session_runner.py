@@ -4771,6 +4771,8 @@ async def test_server_vad_speech_stopped_does_not_end_the_turn_of_an_auto_respon
         h.runner.control._detector = _speech_then_stop()
         first = await h.run(append_audio())
         assert "input_audio_buffer.speech_started" in types(first)
+        payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert payload["force_listen"] is True, "the model listens while the user speaks"
         # A partial unit, like the trailing silence of a real utterance: it is
         # what a commit here would submit as the turn's final append.
         second = await h.run(append_audio(samples=8000, is_speech=False, value=0.0))
@@ -4798,6 +4800,48 @@ async def test_server_vad_speech_stopped_still_commits_a_turn_mode_session() -> 
         committed = find(events, "input_audio_buffer.committed")
         assert "realtime_event_id" not in committed.details
         assert len(_final_submissions(h)) == 1, "the detector's stop commits the turn and starts the response"
+        payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+        assert payload["force_listen"] is False, "a forced listen would leave the turn unanswered"
+    finally:
+        await close_harness(h)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("client_force_listen", [False, True])
+async def test_server_vad_speech_interrupts_a_turn_mode_reply(client_force_listen: bool) -> None:
+    """Only the client's own ``force_listen`` keeps the reply running.
+
+    The detector sets the same hint while speech is active. Taken for the
+    client's, it left the reply running and the committed speech never reached
+    Stage 0.
+    """
+    h = await open_harness(auto_response=False)
+    try:
+        await h.run(append_audio())
+        await h.run(commands.Commit(create_response=True))
+        await h.deliver_and_settle(tts_output(h.stage0_request_id(), samples=24000, text="hello"))
+        response_id = h.session.active_response_id
+        assert response_id is not None
+        h.session.config.overlap_policy = "barge_in_on_speech"
+        h.runner.control._detector = _speech_then_stop(continuation=True)
+
+        speech = replace(
+            append_audio(samples=8000, value=0.5), hints={"force_listen": True} if client_force_listen else {}
+        )
+        events = await h.run(speech) + await h.run(speech)
+        events += await h.run(append_audio(samples=8000, is_speech=False, value=0.0))
+
+        assert types(events).count("input_audio_buffer.committed") == 1
+        reason = find(events, "overlap.decision").details["reason"]
+        if client_force_listen:
+            assert reason == "client_force_listen"
+            assert h.session.active_response_id == response_id
+        else:
+            assert reason == "server_vad_speech_started"
+            assert find(events, "response.done").status == "cancelled"
+            payload = h.port.submissions[-1].prompt["model_intermediate_buffer"]["duplex"]["payload"]
+            assert base64.b64decode(payload["audio"]) == speech.audio * 2
+            assert payload["force_listen"] is False
     finally:
         await close_harness(h)
 
